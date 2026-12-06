@@ -69,7 +69,7 @@ def run(split=None, smoke: bool = False, out=None, strict: bool = True, threads:
                 print(f"  refused: {e}")
         d = json.loads(raw_path(unit, out).read_text())
         print(f"  reproduction {d['reproduction']:.3g} (phase 1 {d['phase1Reproduction']:.3g}), "
-              f"explained {'models' in d}, {d['seconds']} s", flush=True)
+              f"explained {'conditions' in d}, {d['seconds']} s", flush=True)
     return out
 
 
@@ -89,7 +89,7 @@ def merge(out=None, raw=None) -> Path:
             status["notReproduced"].append(f"{unit} ({d['reproduction']:.3g})")
         if not d.get("strict", True):
             status["strictFalse"].append(unit)
-        if "models" not in d:
+        if "conditions" not in d:
             status["notExplained"].append(unit)
             continue
         units[unit] = d

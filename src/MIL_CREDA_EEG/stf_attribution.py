@@ -11,7 +11,10 @@ into the others through the reference.
 
 `run_unit` retrains a unit's MIL-CREDA pick exactly as `attention_influence.run_ieee` does, checks
 that it reproduces the reported test BA and AUC, checks that the phase-1 model reproduces the base's
-own prediction, and explains every target-test subject under both models: the logit of P(ADHD).
+own prediction, and explains three conditions: the held-out source subjects under the phase-1 model,
+the target-test subjects under the phase-1 model (before adaptation) and under MIL-CREDA (after).
+Each bag gets STF-KernelSHAP and chapter 6's other model-agnostic methods (`bag_xai`: KernelSHAP,
+LIME, Occlusion), on the head's logits and probabilities, plus Deletion MoRF and ROAD.
 Writes `stf-<unit_key>-<tag>.json`.
 """
 from __future__ import annotations
@@ -96,10 +99,22 @@ class BagSTFExplainer(STFKernelSHAPExplainer):
                 "full": self._coalition_model(np.ones((1, self.M_tilde)))[0]}
 
 
-def bag_logit_fn(model, device):
-    """(m, n, C, T) -> (m, 1): logit of P(class 1 = ADHD) on the target path, one bag per row, read
-    before the head's softmax (`EEGNetHead`: linear, then softmax), so log(p1 / p0) never saturates.
-    Eval mode as in `two_phase.evaluate`."""
+#: outputs of `bag_output_fn`, in order
+OUTPUTS = ("logitControl", "logitADHD", "probControl", "probADHD")
+#: methods explained per bag, in chapter 6's column order (model-agnostic ones only)
+METHODS = ("KernelSHAP", "LIME", "Occlusion", "STF-KernelSHAP")
+#: training windows averaged into the fill of KernelSHAP, LIME and Occlusion (chapter 6's LIME rule caps at 200)
+FILL_WINDOWS = 200
+#: conditions explained per unit: (key, model, side, domain)
+CONDITIONS = (("source", "phase1", "source_test", "source"), ("targetBefore", "phase1", "target_test", "target"),
+              ("targetAfter", "milcreda", "target_test", "target"))
+#: training side whose windows give each domain's fill
+FILL_SIDE = {"source": "source", "target": "target"}
+
+
+def bag_output_fn(model, device, domain: str = "target"):
+    """(m, n, C, T) -> (m, 4): the head's two logits (before the softmax) and its two probabilities,
+    class 1 = ADHD, one bag per row, through `domain`'s path. Eval mode as in `two_phase.evaluate`."""
     import torch
     from MIL_CREDA_EEG import two_phase
 
@@ -109,35 +124,86 @@ def bag_logit_fn(model, device):
         model.eval()
         try:
             with torch.no_grad():
-                Z = model.represent(model.bag_pairs(model.embed(bags, "target", chunk=two_phase.EVAL_CHUNK)))
+                Z = model.represent(model.bag_pairs(model.embed(bags, domain, chunk=two_phase.EVAL_CHUNK)))
                 g = model.head.linear(Z).double()
         finally:
             for m, mode in modes.items():
                 m.train(mode)
-        return (g[:, 1] - g[:, 0]).cpu().numpy()[:, None]
+        return torch.cat([g, torch.softmax(g, -1)], 1).cpu().numpy()
     return fn
 
 
-def explain_bags(model, bags, device, nsamples=NSAMPLES, seed=SEED) -> list[dict]:
-    """One row per bag: subject, label, windows, logit, base, full-coalition logit and phi (C x bands)."""
-    fn = bag_logit_fn(model, device)
+def _windows(b) -> np.ndarray:
+    return b.windows.detach().cpu().numpy() if hasattr(b.windows, "detach") else np.asarray(b.windows)
+
+
+def train_fill(bags, n: int = FILL_WINDOWS, seed: int = SEED) -> np.ndarray:
+    """Mean (C, T) of `n` training windows drawn at random from `bags`: the value a removed point takes
+    in KernelSHAP, LIME and Occlusion (chapter 6 fills with the mean of a training background)."""
+    W = np.concatenate([_windows(b) for b in bags])
+    idx = np.random.default_rng(seed).choice(len(W), min(n, len(W)), replace=False)
+    return W[idx].mean(0).astype(np.float32)
+
+
+def explain_subject(fn, X, fill, cut: float, seed: int, nsamples: int = NSAMPLES) -> dict:
+    """The four methods on one bag, reduced to what the figures and the table need: per method the
+    channel map of every output (STF-KernelSHAP: channel x band), and Deletion MoRF / ROAD toward the
+    class the model predicts (p(ADHD) > cut), on probabilities as in chapter 6."""
+    from MIL_CREDA_EEG import bag_xai as BX
+
+    X = np.asarray(X, np.float32)
+    C, T = X.shape[1:]
+    out = fn(X[None])[0]
+    pred = int(out[3] > cut)
+    probs = lambda xb: fn(xb)[:, 2:]
+    times, maps, rel = {}, {}, {}
+    t = time.time()
+    stf = BagSTFExplainer(fn, X)
+    r = stf.explain_cells(nsamples=nsamples, seed=seed)
+    times["STF-KernelSHAP"] = time.time() - t
+    maps["STF-KernelSHAP"], rel["STF-KernelSHAP"] = r["phi"], r["phi"][2 + pred].ravel()
+    t = time.time()
+    ks = BX.kernelshap(fn, X, fill, seed=seed)
+    times["KernelSHAP"] = time.time() - t
+    maps["KernelSHAP"], rel["KernelSHAP"] = ks["phi"].mean(-1), ks["phi"][2 + pred].ravel()
+    t = time.time()
+    li = BX.lime(probs, X, fill, seed=seed)
+    times["LIME"] = time.time() - t
+    maps["LIME"], rel["LIME"] = li.mean(-1), li[pred].ravel()
+    t = time.time()
+    oc = BX.occlusion(fn, X, fill)
+    times["Occlusion"] = time.time() - t
+    maps["Occlusion"], rel["Occlusion"] = oc.mean(-1), oc[2 + pred].ravel()
+    zero = np.zeros((C, T), np.float32)
+    fid = {}
+    for m in METHODS:
+        remove = ((lambda keep: stf.coalition_to_bag(keep.astype(float))) if m == "STF-KernelSHAP"
+                  else (lambda keep: BX.mask_bag(X, keep.reshape(C, T), zero)))
+        fid[m] = BX.fidelity(probs, X, rel[m], remove, predicted=pred)
+    return {"outputs": out.tolist(), "predicted": pred, "n": int(X.shape[0]),
+            "stfBase": r["base"].tolist(), "stfFull": np.asarray(r["full"]).tolist(),
+            "maps": {m: np.round(v, 8).tolist() for m, v in maps.items()}, "fidelity": fid,
+            "seconds": {m: round(v, 2) for m, v in times.items()}}
+
+
+def explain_bags(model, bags, device, fill, cut, domain="target", nsamples=NSAMPLES, seed=SEED) -> list[dict]:
+    """One row per bag: subject, label and `explain_subject`'s result."""
+    fn = bag_output_fn(model, device, domain)
     rows = []
     for k, b in enumerate(bags):
-        X = b.windows.detach().cpu().numpy() if hasattr(b.windows, "detach") else np.asarray(b.windows)
-        ex = BagSTFExplainer(fn, X)
-        r = ex.explain_cells(nsamples=nsamples, seed=seed + k)
-        rows.append({"subject": b.subject, "label": int(b.label), "n": int(X.shape[0]),
-                     "logit": float(fn(X[None])[0, 0]), "base": float(r["base"][0]),
-                     "full": float(r["full"][0]), "phi": r["phi"][0].round(8).tolist()})
+        row = explain_subject(fn, _windows(b), fill, cut, seed + k, nsamples)
+        rows.append({"subject": b.subject, "label": int(b.label), **row})
     return rows
 
 
 def run_unit(unit_key: str, tag: str = "cef", threads: int | None = 1, workdir=None, bases=None,
              ieee_root=None, picks=None, strict: bool = True, nsamples: int = NSAMPLES,
              subjects: int | None = None) -> dict:
-    """Retrain the unit's `tag` pick (as `attention_influence.run_ieee`), check both models, explain
-    the target-test subjects (the first `subjects` only, for a smoke run). Refuses, when `strict`, unless
-    the pick reproduces its reported test BA and AUC within `IEEE_TOLERANCE`."""
+    """Retrain the unit's `tag` pick (as `attention_influence.run_ieee`), check both models, and explain
+    CONDITIONS: the held-out source subjects under phase 1, the target-test subjects under phase 1
+    (before adaptation) and under MIL-CREDA (after). Only the first `subjects` bags of each side for a
+    smoke run. Refuses, when `strict`, unless the pick reproduces its reported test BA and AUC within
+    `IEEE_TOLERANCE`."""
     import torch
     from MIL_CREDA_EEG import attention_influence as AI, criteria_pool as C, ieee_pool as I, xcompare as XC
 
@@ -152,9 +218,10 @@ def run_unit(unit_key: str, tag: str = "cef", threads: int | None = 1, workdir=N
     workdir.mkdir(parents=True, exist_ok=True)
     target = workdir / f"stf-{unit_key}-{tag}.json"
     try:
-        b, tt, dev, cut = s["b"], s["sides"]["target_test"], s["dev"], s["cut"]
+        b, sides, dev, cut = s["b"], s["sides"], s["dev"], s["cut"]
+        tt = sides["target_test"]
         phase1 = copy.deepcopy(b["prepared"])           # before training, which may touch the base
-        model, _ = C.train(AI.METHOD, params, b, s["sides"], s["cfg"], dev, tseed, s["rot"], s["name"], I.EPOCHS2)
+        model, _ = C.train(AI.METHOD, params, b, sides, s["cfg"], dev, tseed, s["rot"], s["name"], I.EPOCHS2)
         with C._wrapper(AI.METHOD, b, params.get("tau_att", 1.0)), torch.no_grad():
             on_test = XC.snapshot(model, tt, cut, dev)
             on_p1 = XC.snapshot(phase1, tt, cut, dev)
@@ -165,17 +232,22 @@ def run_unit(unit_key: str, tag: str = "cef", threads: int | None = 1, workdir=N
                "threads": threads, "cut": cut, "pickBA": pick["BA"], "pickAUC": pick["AUC"],
                "BAtest": on_test["BA"], "AUCtest": on_test["AUC"], "reproduction": gap,
                "reproduces": gap <= AI.IEEE_TOLERANCE, "phase1BA": on_p1["BA"], "phase1AUC": on_p1["AUC"],
-               "phase1Reproduction": gap1, "strict": bool(strict), "nsamples": int(nsamples), "seed": SEED,
+               "phase1Reproduction": gap1, "phase1SourceTest": b.get("sourceTest"), "strict": bool(strict),
+               "nsamples": int(nsamples), "seed": SEED, "outputs": list(OUTPUTS), "methods": list(METHODS),
                "bands": [list(x) for x in BANDS], "bandLabels": list(BAND_LABELS), "channels": list(CHANNELS)}
         if out["reproduces"] or not strict:
-            bags = list(tt)[:subjects] if subjects else list(tt)
-            out["models"] = {"phase1": explain_bags(phase1, bags, dev, nsamples),
-                             "milcreda": explain_bags(model, bags, dev, nsamples)}
+            models = {"phase1": phase1, "milcreda": model}
+            fills = {d: train_fill(sides[side]) for d, side in FILL_SIDE.items()}
+            out["conditions"] = {}
+            for key, mkey, side, domain in CONDITIONS:
+                bags = list(sides[side])[:subjects] if subjects else list(sides[side])
+                out["conditions"][key] = explain_bags(models[mkey], bags, dev, fills[domain], cut, domain, nsamples)
+                print(f"  {unit_key} {key}: {len(bags)} bags, {round(time.time() - t0)} s", flush=True)
     finally:
         s["stack"].close()
     out["seconds"] = round(time.time() - t0, 1)
     target.write_text(json.dumps(out))
-    if "models" not in out:
+    if "conditions" not in out:
         raise RuntimeError(f"{unit_key} {tag}: test BA/AUC {out['BAtest']}/{out['AUCtest']} do not reproduce "
                            f"the pick's {pick['BA']}/{pick['AUC']}")
     return out
