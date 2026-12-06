@@ -10,11 +10,11 @@ C, Q, METHODS = 19, 5, ("KernelSHAP", "LIME", "Occlusion", "STF-KernelSHAP")
 
 
 def _row(label, unit_offset, rng, effect_channel=4, effect_band=1):
-    """Attributions of one subject: a large per-unit offset on every output, plus a class effect that
-    adds to the logit of the subject's own class on one channel (one channel x band for STF)."""
+    """Attributions of one subject: a large per-unit offset on every output, plus, for an ADHD subject,
+    an effect on the ADHD output on one channel (one channel x band for STF)."""
     def outputs(shape, n_out):
         A = unit_offset + 0.05 * rng.standard_normal((n_out,) + shape)
-        idx = (label, effect_channel) if len(shape) == 1 else (label, effect_channel, effect_band)
+        idx = (1, effect_channel) if len(shape) == 1 else (1, effect_channel, effect_band)
         A[idx] += 1.0 if label == 1 else 0.0
         return A.tolist()
     fid = {"fractions": [0, 50, 100], "morf": [0.9, 0.5, 0.5], "road": [0.0, 0.3, 0.0],
@@ -36,7 +36,7 @@ def _summary(tmp_path):
     return tmp_path
 
 
-def test_maps_center_each_unit_and_find_the_class_effect(tmp_path):
+def test_maps_center_each_unit_and_find_the_adhd_effect(tmp_path):
     maps = S.class_maps(_summary(tmp_path))
     c = maps["conditions"]["targetAfter"]
     assert (c["nADHD"], c["nControl"]) == (16, 8)

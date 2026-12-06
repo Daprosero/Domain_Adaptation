@@ -10,12 +10,13 @@ subjects under phase 1 (`targetBefore`) and under MIL-CREDA (`targetAfter`). Eac
 model-agnostic methods (KernelSHAP, LIME, Occlusion, STF-KernelSHAP) and Deletion MoRF / ROAD. The ten
 units' target-test halves partition the cohort, so the target rows hold each of the 121 children once.
 
-Maps follow chapter 6 (`stf_class_difference_CSR`, `plot_methods_rows_x6_topomap_difference`): each
-subject's attribution toward its true class (logits; LIME on probabilities), the median over the ADHD
-children minus the median over the controls, divided by its largest absolute value. One step is added:
-every unit's attributions are first centered on that unit's class-balanced median, because here ten
-models explain the cohort where chapter 6 had one, and each model's zero-baseline offset would otherwise
-swamp the class difference.
+Maps follow chapter 6 (`stf_class_difference_CSR`, `plot_methods_rows_x6_topomap_difference`): the
+median attribution over the ADHD children minus that over the controls, divided by its largest absolute
+value. Two steps differ, both because ten models explain the cohort where chapter 6 had one. Every
+subject is explained toward ADHD (the ADHD logit; LIME's ADHD probability), not toward its own class:
+the head's two logits are nearly opposite, so the own-class contrast would add the two groups instead
+of subtracting them. And every unit's attributions are first centered on that unit's class-balanced
+median, because each model's zero-baseline offset would otherwise swamp the class difference.
 """
 from __future__ import annotations
 
@@ -120,22 +121,19 @@ def _load(summary_dir=None) -> dict:
 
 
 def _outputs(rows, method) -> np.ndarray:
-    """(subjects, 2, ...) per-subject attributions of the two classes: logits for KernelSHAP, Occlusion
-    and STF-KernelSHAP, probabilities for LIME (chapter 6's topomap setting)."""
-    A = np.array([r["maps"][method] for r in rows], float)
-    return A if method == "LIME" else A[:, :2]
+    """(subjects, ...) per-subject attributions toward ADHD: the ADHD logit for KernelSHAP, Occlusion and
+    STF-KernelSHAP, the ADHD probability for LIME (chapter 6's topomap outputs)."""
+    return np.array([r["maps"][method][1] for r in rows], float)
 
 
-def _true_class(A, y, units) -> np.ndarray:
-    """Each subject's attribution toward its true class, every output first centered on its unit's
-    class-balanced median (the mean of the unit's ADHD and control medians), so the unit's offset is
-    removed whatever its class ratio; a unit with one class only is centered on its median."""
+def _centered(A, y, units) -> np.ndarray:
+    """Every unit's attributions centered on its class-balanced median (the mean of the unit's ADHD and
+    control medians), so each model's offset is removed whatever the unit's class ratio."""
     A = A.copy()
     for u in set(units):
         m = units == u
-        meds = [np.median(A[m & (y == k)], 0) for k in (0, 1) if np.any(m & (y == k))]
-        A[m] -= np.mean(meds, 0)
-    return A[np.arange(len(y)), y]
+        A[m] -= np.mean([np.median(A[m & (y == k)], 0) for k in (0, 1) if np.any(m & (y == k))], 0)
+    return A
 
 
 def _difference(A, y):
@@ -145,11 +143,11 @@ def _difference(A, y):
 def _stable(A, y, units, reduce, rng) -> np.ndarray:
     """Cells whose class difference stays clear of zero over BOOTSTRAP resamples of the subjects
     (|z| > 2); the unit centering is redone inside every resample."""
-    diff = reduce(_difference(_true_class(A, y, units), y))
+    diff = reduce(_difference(_centered(A, y, units), y))
     B = []
     for _ in range(BOOTSTRAP):
         i = rng.integers(0, len(y), len(y))
-        B.append(reduce(_difference(_true_class(A[i], y[i], units[i]), y[i])))
+        B.append(reduce(_difference(_centered(A[i], y[i], units[i]), y[i])))
     return np.abs(diff / (np.std(B, 0) + 1e-12)) > 2
 
 
@@ -171,10 +169,10 @@ def class_maps(summary_dir=None) -> dict:
             A = _outputs(rows, m)
             channels = (lambda D: D.mean(-1)) if m == "STF-KernelSHAP" else (lambda D: D)
             if m == "STF-KernelSHAP":                             # chapter 6: cell differences, then mean
-                cells = _difference(_true_class(A, y, units), y)
+                cells = _difference(_centered(A, y, units), y)
                 c["bandMap"] = (cells / (np.abs(cells).max() + 1e-12)).tolist()
                 c["bandStable"] = _stable(A, y, units, lambda D: D, rng).tolist()
-            diff = channels(_difference(_true_class(A, y, units), y))
+            diff = channels(_difference(_centered(A, y, units), y))
             c["maps"][m] = (diff / (np.abs(diff).max() + 1e-12)).tolist()
             c["stableCells"][m] = int(_stable(A, y, units, channels, rng).sum())
         c["bandStableCells"] = int(np.sum(c["bandStable"]))
