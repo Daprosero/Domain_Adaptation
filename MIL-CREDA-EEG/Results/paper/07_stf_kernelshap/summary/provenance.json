@@ -1,0 +1,15 @@
+{
+ "note": "every unit reproduces its pick exactly (gap 0); r2h1 and r4h1 do not reproduce on Apple silicon and ran on Kaggle",
+ "units": {
+  "ieee-r0h0": "Apple M-series Mac (macOS, torch 2.13, CPU)",
+  "ieee-r0h1": "Apple M-series Mac (macOS, torch 2.13, CPU)",
+  "ieee-r1h0": "Apple M-series Mac (macOS, torch 2.13, CPU)",
+  "ieee-r2h0": "Apple M-series Mac (macOS, torch 2.13, CPU)",
+  "ieee-r3h0": "Apple M-series Mac (macOS, torch 2.13, CPU)",
+  "ieee-r3h1": "Apple M-series Mac (macOS, torch 2.13, CPU)",
+  "ieee-r4h0": "Apple M-series Mac (macOS, torch 2.13, CPU)",
+  "ieee-r1h1": "Kaggle CPU (juanouter)",
+  "ieee-r2h1": "Kaggle CPU (andrescanamejoy)",
+  "ieee-r4h1": "Kaggle CPU (sofiaescalante)"
+ }
+}

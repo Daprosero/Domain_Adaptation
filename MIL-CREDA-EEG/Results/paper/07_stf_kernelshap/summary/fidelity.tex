@@ -1,0 +1,12 @@
+\begin{tabular}{lcccccc}
+\toprule
+\textbf{Method} & \multicolumn{3}{c}{\textbf{Deletion-AUC} \boldmath{$\downarrow$}} & \multicolumn{3}{c}{\textbf{ROAD-AUC} \boldmath{$\uparrow$}} \\
+\cmidrule{2-7}
+ & {\textbf{Source}} & {\textbf{Before}} & {\textbf{After}} & {\textbf{Source}} & {\textbf{Before}} & {\textbf{After}} \\
+\midrule
+\textbf{STF-KernelSHAP} & \textbf{0.032~$\pm$~0.025} & \textbf{0.030~$\pm$~0.025} & \textbf{0.037~$\pm$~0.046} & \textbf{0.945~$\pm$~0.002} & \textbf{0.945~$\pm$~0.000} & \textbf{0.935~$\pm$~0.039} \\
+Occlusion & 0.077~$\pm$~0.071 & 0.065~$\pm$~0.054 & 0.080~$\pm$~0.070 & 0.891~$\pm$~0.102 & 0.902~$\pm$~0.058 & 0.870~$\pm$~0.077 \\
+KernelSHAP & 0.500~$\pm$~0.459 & 0.603~$\pm$~0.450 & 0.588~$\pm$~0.445 & 0.123~$\pm$~0.520 & $-$0.018~$\pm$~0.463 & 0.001~$\pm$~0.426 \\
+LIME & 0.578~$\pm$~0.443 & 0.589~$\pm$~0.437 & 0.569~$\pm$~0.445 & $-$0.115~$\pm$~0.367 & $-$0.080~$\pm$~0.353 & 0.007~$\pm$~0.395 \\
+\bottomrule
+\end{tabular}
