@@ -386,7 +386,8 @@ def render_cases(units=CASES, summary_dir=None, out=None) -> Path:
     info = mne.create_info(ch_names=meta["channels"], sfreq=1, ch_types="eeg")
     info.set_montage("standard_1020", on_missing="ignore")
     bands = [lab.capitalize() for lab in meta["bandLabels"]]
-    rows = [(u, cond, f"{u[5:]}, {label} adaptation")
+    name = lambda u: "Rotation {}, half {}".format(*(int(k) + 1 for k in u[-3::2]))   # ieee-r3h1 -> 4, 2
+    rows = [(u, cond, f"{name(u)},\n{label} adaptation")
             for u in cases for cond, label in (("targetBefore", "before"), ("targetAfter", "after"))]
     fig, axes = plt.subplots(len(rows), len(bands), figsize=(CELL * len(bands), 3.0 * len(rows)))
     for i, (u, cond, title) in enumerate(rows):
