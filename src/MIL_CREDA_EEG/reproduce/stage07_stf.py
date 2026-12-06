@@ -1,16 +1,21 @@
-"""Stage 07, STF-KernelSHAP on MIL-CREDA: which channel x band cells drive the subject decisions on
-ADHD/Control Children, before and after adaptation. It connects the thesis's MIL-CREDA chapter with its
-STF-KernelSHAP chapter; it is not part of the MIL-CREDA paper.
+"""Stage 07, chapter 6's attribution analysis on MIL-CREDA (ADHD/Control Children): which channels and
+channel x band cells drive the subject decisions, in the source domain, in the target domain before
+adaptation, and after it, and how faithful each explanation is. It connects the thesis's MIL-CREDA
+chapter with its STF-KernelSHAP chapter; it is not part of the MIL-CREDA paper.
 
 Per unit (`stf_attribution.run_unit`): the cef pick is retrained from the frozen phase-1 base exactly as
 stage 05 retrains it, and the run refuses to explain it unless it reproduces the reported test BA and AUC.
-Every target-test subject is then explained under the phase-1 model and under MIL-CREDA: 95 players
-(19 channels x the trunk's 5 bands), one mask shared by the subject's windows, zero spectral baseline,
-500 coalitions, the logit of ADHD read before the softmax. The ten units' target-test halves partition
-the cohort, so the merged rows hold each of the 121 children once.
+Three conditions are explained: the held-out source subjects under phase 1 (`source`), the target-test
+subjects under phase 1 (`targetBefore`) and under MIL-CREDA (`targetAfter`). Each bag gets chapter 6's
+model-agnostic methods (KernelSHAP, LIME, Occlusion, STF-KernelSHAP) and Deletion MoRF / ROAD. The ten
+units' target-test halves partition the cohort, so the target rows hold each of the 121 children once.
 
-`render` draws, per model, the difference between the median attribution of the ADHD children and that
-of the controls, normalized by its largest absolute value (chapter 6's `stf_class_difference_CSR`).
+Maps follow chapter 6 (`stf_class_difference_CSR`, `plot_methods_rows_x6_topomap_difference`): each
+subject's attribution toward its true class (logits; LIME on probabilities), the median over the ADHD
+children minus the median over the controls, divided by its largest absolute value. One step is added:
+every unit's attributions are first centered on that unit's class-balanced median, because here ten
+models explain the cohort where chapter 6 had one, and each model's zero-baseline offset would otherwise
+swamp the class difference.
 """
 from __future__ import annotations
 
@@ -25,7 +30,7 @@ from MIL_CREDA_EEG import repro
 
 STAGE = "07_stf_kernelshap"
 UNITS = tuple(f"ieee-r{r}h{h}" for r in range(5) for h in range(2))
-MODELS = (("phase1", "Phase 1 (source only)"), ("milcreda", "MIL-CREDA (adapted)"))
+SEED = 42
 SMOKE_UNIT, SMOKE_SUBJECTS = "ieee-r3h1", 2
 
 
@@ -99,67 +104,208 @@ def merge(out=None, raw=None) -> Path:
     return out
 
 
-def class_maps(summary_dir=None) -> dict:
-    """Per model: subjects per class, median attribution per class, their difference (ADHD - control) and
-    the difference normalized by its largest absolute value, each (channels, bands)."""
+CONDS = (("source", "Source"), ("targetBefore", "Target, before adaptation"),
+         ("targetAfter", "Target, after adaptation"))
+METHOD_COLORS = {"KernelSHAP": "#1f77b4", "LIME": "#ff7f0e", "Occlusion": "#2ca02c", "STF-KernelSHAP": "#8c564b"}
+#: chapter 6's figure sizes and fonts (`topoplots.py`)
+CELL, FONT, LEGEND, NAMES = 3.1, 15.4, 14.3, 9.36
+BOOTSTRAP = 300
+
+
+def _load(summary_dir=None) -> dict:
     d = json.loads((Path(summary_dir or repro.results_dir(STAGE) / "summary") / "stf.json").read_text())
     if not d:
         raise ValueError("no explained unit in the summary")
+    return d
+
+
+def _outputs(rows, method) -> np.ndarray:
+    """(subjects, 2, ...) per-subject attributions of the two classes: logits for KernelSHAP, Occlusion
+    and STF-KernelSHAP, probabilities for LIME (chapter 6's topomap setting)."""
+    A = np.array([r["maps"][method] for r in rows], float)
+    return A if method == "LIME" else A[:, :2]
+
+
+def _true_class(A, y, units) -> np.ndarray:
+    """Each subject's attribution toward its true class, every output first centered on its unit's
+    class-balanced median (the mean of the unit's ADHD and control medians), so the unit's offset is
+    removed whatever its class ratio; a unit with one class only is centered on its median."""
+    A = A.copy()
+    for u in set(units):
+        m = units == u
+        meds = [np.median(A[m & (y == k)], 0) for k in (0, 1) if np.any(m & (y == k))]
+        A[m] -= np.mean(meds, 0)
+    return A[np.arange(len(y)), y]
+
+
+def _difference(A, y):
+    return np.median(A[y == 1], 0) - np.median(A[y == 0], 0)
+
+
+def _stable(A, y, units, reduce, rng) -> np.ndarray:
+    """Cells whose class difference stays clear of zero over BOOTSTRAP resamples of the subjects
+    (|z| > 2); the unit centering is redone inside every resample."""
+    diff = reduce(_difference(_true_class(A, y, units), y))
+    B = []
+    for _ in range(BOOTSTRAP):
+        i = rng.integers(0, len(y), len(y))
+        B.append(reduce(_difference(_true_class(A[i], y[i], units[i]), y[i])))
+    return np.abs(diff / (np.std(B, 0) + 1e-12)) > 2
+
+
+def class_maps(summary_dir=None) -> dict:
+    """Per condition: per method the normalized channel map (Figure A), STF-KernelSHAP's normalized
+    channel x band map (Figure B), class sizes and the cells stable under a subject bootstrap."""
+    d = _load(summary_dir)
     meta = next(iter(d.values()))
     out = {"channels": meta["channels"], "bandLabels": meta["bandLabels"], "bands": meta["bands"],
-           "units": sorted(d), "models": {}}
-    for key, _ in MODELS:
-        rows = [r for u in d.values() for r in u["models"][key]]
-        phi = np.array([r["phi"] for r in rows], float)
+           "methods": meta["methods"], "units": sorted(d), "conditions": {}}
+    rng = np.random.default_rng(SEED)
+    for cond, _ in CONDS:
+        rows = [r for u in sorted(d) for r in d[u]["conditions"][cond]]
+        units = np.array([u for u in sorted(d) for _ in d[u]["conditions"][cond]])
+        c = {"nADHD": int(sum(r["label"] for r in rows)), "nControl": int(sum(1 - r["label"] for r in rows)),
+             "maps": {}, "stableCells": {}}
         y = np.array([r["label"] for r in rows])
-        diff = np.median(phi[y == 1], 0) - np.median(phi[y == 0], 0)
-        top = float(np.max(np.abs(diff)))
-        out["models"][key] = {"nADHD": int((y == 1).sum()), "nControl": int((y == 0).sum()),
-                              "diff": diff.tolist(), "diffNorm": (diff / top if top > 1e-12 else diff * 0).tolist(),
-                              "medianBase": float(np.median([r["base"] for r in rows])),
-                              "maxFullGap": float(max(abs(r["full"] - r["logit"]) for r in rows))}
-    a, b = (np.ravel(out["models"][k]["diff"]) for k, _ in MODELS)
-    out["pearsonPhase1MilCreda"] = float(np.corrcoef(a, b)[0, 1])
+        for m in meta["methods"]:
+            A = _outputs(rows, m)
+            channels = (lambda D: D.mean(-1)) if m == "STF-KernelSHAP" else (lambda D: D)
+            if m == "STF-KernelSHAP":                             # chapter 6: cell differences, then mean
+                cells = _difference(_true_class(A, y, units), y)
+                c["bandMap"] = (cells / (np.abs(cells).max() + 1e-12)).tolist()
+                c["bandStable"] = _stable(A, y, units, lambda D: D, rng).tolist()
+            diff = channels(_difference(_true_class(A, y, units), y))
+            c["maps"][m] = (diff / (np.abs(diff).max() + 1e-12)).tolist()
+            c["stableCells"][m] = int(_stable(A, y, units, channels, rng).sum())
+        c["bandStableCells"] = int(np.sum(c["bandStable"]))
+        out["conditions"][cond] = c
     return out
 
 
-def render(summary_dir=None, out=None) -> Path:
-    """Figure: one row per model, one topographic map per band, normalized ADHD - control difference."""
+def fidelity_table(summary_dir=None) -> dict:
+    """Per condition and method: mean and std of the per-subject Deletion-AUC and ROAD-AUC, the mean
+    curves, and the methods' mean rank over the two AUCs (lower Deletion, higher ROAD is better)."""
+    d = _load(summary_dir)
+    meta = next(iter(d.values()))
+    out = {}
+    for cond, _ in CONDS:
+        rows = [r for u in sorted(d) for r in d[u]["conditions"][cond]]
+        t = {}
+        for m in meta["methods"]:
+            f = [r["fidelity"][m] for r in rows]
+            de, ro = np.array([x["deletionAUC"] for x in f]), np.array([x["roadAUC"] for x in f])
+            t[m] = {"deletionAUC": [float(de.mean()), float(de.std(ddof=1))],
+                    "roadAUC": [float(ro.mean()), float(ro.std(ddof=1))], "n": len(f),
+                    "fractions": f[0]["fractions"], "morf": np.mean([x["morf"] for x in f], 0).tolist(),
+                    "road": np.mean([x["road"] for x in f], 0).tolist()}
+        dr = {m: r for r, m in enumerate(sorted(t, key=lambda m: t[m]["deletionAUC"][0]), 1)}
+        rr = {m: r for r, m in enumerate(sorted(t, key=lambda m: -t[m]["roadAUC"][0]), 1)}
+        for m in t:
+            t[m]["meanRank"] = (dr[m] + rr[m]) / 2
+        out[cond] = t
+    return out
+
+
+def _topomap(ax, values, info, names):
+    import mne
+
+    im, _ = mne.viz.plot_topomap(values, info, axes=ax, show=False, names=names, sensors=True, contours=3,
+                                 cmap="RdBu_r", vlim=(-1.0, 1.0))
+    for t in ax.texts:
+        t.set_fontsize(NAMES)
+    return im
+
+
+def _colorbar(fig, im, rect):
+    cax = fig.add_axes(rect)
+    cb = fig.colorbar(im, cax=cax)
+    cb.set_label("Normalized difference", fontsize=FONT)
+    cb.set_ticks([-1, -0.5, 0, 0.5, 1])
+    cb.ax.tick_params(labelsize=LEGEND)
+
+
+def render(summary_dir=None, out=None) -> dict:
+    """Figure A (methods x conditions, chapter 6's Figure 6.16 style), Figure B (STF-KernelSHAP bands x
+    conditions, Figure 6.17), Figure C (Deletion MoRF and ROAD, Figure 6.18) and the fidelity table."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
+    from matplotlib.lines import Line2D
     import mne
 
-    maps = class_maps(summary_dir)
+    maps, table = class_maps(summary_dir), fidelity_table(summary_dir)
     out = Path(out) if out else repro.results_dir(STAGE) / "figures"
     out.mkdir(parents=True, exist_ok=True)
-    (out.parent / "summary").mkdir(exist_ok=True)
-    (out.parent / "summary" / "maps.json").write_text(json.dumps(maps, indent=1))
+    summ = out.parent / "summary"
+    summ.mkdir(exist_ok=True)
+    (summ / "maps.json").write_text(json.dumps(maps, indent=1))
+    (summ / "fidelity.json").write_text(json.dumps(table, indent=1))
     info = mne.create_info(ch_names=maps["channels"], sfreq=1, ch_types="eeg")
     info.set_montage("standard_1020", on_missing="ignore")
-    names = [f"{lab.capitalize()}\n{a}-{b} Hz" for lab, (a, b) in zip(maps["bandLabels"], maps["bands"])]
-    plt.rcParams.update({"font.size": 8})
-    fig, axes = plt.subplots(len(MODELS), len(names), figsize=(6.3, 2.9), constrained_layout=True)
-    im = None
-    for i, (key, title) in enumerate(MODELS):
-        D = np.array(maps["models"][key]["diffNorm"])
-        for j, name in enumerate(names):
-            ax = axes[i, j]
-            im, _ = mne.viz.plot_topomap(D[:, j], info, axes=ax, show=False, names=maps["channels"], sensors=True,
-                                         contours=3, cmap="RdBu_r", vlim=(-1.0, 1.0))
-            for t in ax.texts:
-                t.set_fontsize(5)
+    names, methods = maps["channels"], maps["methods"]
+    files = {}
+
+    def row_label(ax, text):
+        ax.text(-0.12, 0.5, text, transform=ax.transAxes, rotation=90, va="center", ha="center", fontsize=FONT)
+
+    fig, axes = plt.subplots(len(CONDS), len(methods), figsize=(CELL * len(methods), CELL * len(CONDS)))
+    for i, (cond, title) in enumerate(CONDS):
+        for j, m in enumerate(methods):
+            im = _topomap(axes[i, j], np.array(maps["conditions"][cond]["maps"][m]), info, names)
             if i == 0:
-                ax.set_title(name, fontsize=8)
-        axes[i, 0].text(-0.25, 0.5, title, transform=axes[i, 0].transAxes, rotation=90, va="center", ha="center",
-                        fontsize=8)
-    cbar = fig.colorbar(im, ax=axes, shrink=0.8, pad=0.02)
-    cbar.set_label("Normalized difference (ADHD - control)", fontsize=8)
-    pdf = out / "stf-milcreda-adhd.pdf"
-    fig.savefig(pdf)
-    fig.savefig(out / "stf-milcreda-adhd.png", dpi=200)
+                axes[i, j].set_title(m, fontsize=FONT, pad=8)
+        row_label(axes[i, 0], title)
+    fig.subplots_adjust(left=.06, right=.9, top=.94, bottom=.03, wspace=.06, hspace=.08)
+    _colorbar(fig, im, [0.92, 0.2, 0.013, 0.6])
+    files["methods"] = out / "stf-milcreda-xai.pdf"
+    fig.savefig(files["methods"], dpi=300, bbox_inches="tight")
+    fig.savefig(files["methods"].with_suffix(".png"), dpi=120, bbox_inches="tight")
     plt.close(fig)
-    m = maps["models"]
-    print(f"{pdf}: {m['phase1']['nADHD']} ADHD / {m['phase1']['nControl']} control; "
-          f"Pearson phase 1 vs MIL-CREDA {maps['pearsonPhase1MilCreda']:.3f}")
-    return pdf
+
+    bands = [lab.capitalize() for lab in maps["bandLabels"]]
+    fig, axes = plt.subplots(len(CONDS), len(bands), figsize=(CELL * len(bands), 3.0 * len(CONDS)))
+    for i, (cond, title) in enumerate(CONDS):
+        B = np.array(maps["conditions"][cond]["bandMap"])
+        for j, b in enumerate(bands):
+            im = _topomap(axes[i, j], B[:, j], info, names)
+            if i == 0:
+                axes[i, j].set_title(b, fontsize=FONT, pad=8)
+        row_label(axes[i, 0], title)
+    fig.subplots_adjust(left=.06, right=.9, top=.94, bottom=.03, wspace=.06, hspace=.08)
+    _colorbar(fig, im, [0.92, 0.2, 0.012, 0.6])
+    files["bands"] = out / "stf-milcreda-stf.pdf"
+    fig.savefig(files["bands"], dpi=300, bbox_inches="tight")
+    fig.savefig(files["bands"].with_suffix(".png"), dpi=120, bbox_inches="tight")
+    plt.close(fig)
+
+    fig, ax = plt.subplots(1, 2, figsize=(13, 4.5), sharex=True)
+    styles = {"targetBefore": "--", "targetAfter": "-"}
+    for cond, ls in styles.items():
+        for m in methods:
+            t = table[cond][m]
+            for k, key in enumerate(("morf", "road")):
+                ax[k].plot(t["fractions"], t[key], ls, color=METHOD_COLORS[m], marker="o", linewidth=1.4,
+                           markersize=4.0)
+    ax[0].set_ylabel("Predicted-class score", fontsize=FONT)
+    ax[0].set_ylim(0, 1.05)
+    ax[1].set_ylabel("Score gap", fontsize=FONT)
+    for a in ax:
+        a.set_xlabel("Percentage removed [%]", fontsize=FONT)
+        a.set_xlim(0, 100)
+        a.grid(alpha=0.3)
+        a.tick_params(labelsize=FONT)
+    handles = [Line2D([], [], color=METHOD_COLORS[m], marker="o", label=m) for m in methods]
+    handles += [Line2D([], [], color="k", linestyle=styles[c], label=t) for c, t in CONDS if c in styles]
+    fig.legend(handles=handles, loc="lower center", ncol=3, frameon=True, fontsize=LEGEND,
+               bbox_to_anchor=(0.5, -0.12))
+    fig.tight_layout(rect=[0, 0.1, 1, 1])
+    files["fidelity"] = out / "stf-milcreda-dr.pdf"
+    fig.savefig(files["fidelity"], dpi=300, bbox_inches="tight")
+    fig.savefig(files["fidelity"].with_suffix(".png"), dpi=120, bbox_inches="tight")
+    plt.close(fig)
+    for f in list(files.values()):
+        print(f)
+    c = maps["conditions"]
+    print("subjects:", {k: (v["nADHD"], v["nControl"]) for k, v in c.items()})
+    print("stable cells:", {k: {**v["stableCells"], "bands": v["bandStableCells"]} for k, v in c.items()})
+    return files
