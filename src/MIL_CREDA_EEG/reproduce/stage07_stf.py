@@ -240,6 +240,7 @@ def render(summary_dir=None, out=None) -> dict:
     summ.mkdir(exist_ok=True)
     (summ / "maps.json").write_text(json.dumps(maps, indent=1))
     (summ / "fidelity.json").write_text(json.dumps(table, indent=1))
+    (summ / "fidelity.tex").write_text(fidelity_latex(table))
     info = mne.create_info(ch_names=maps["channels"], sfreq=1, ch_types="eeg")
     info.set_montage("standard_1020", on_missing="ignore")
     names, methods = maps["channels"], maps["methods"]
@@ -309,3 +310,36 @@ def render(summary_dir=None, out=None) -> dict:
     print("subjects:", {k: (v["nADHD"], v["nControl"]) for k, v in c.items()})
     print("stable cells:", {k: {**v["stableCells"], "bands": v["bandStableCells"]} for k, v in c.items()})
     return files
+
+
+def fidelity_latex(table) -> str:
+    """Chapter 6's fidelity table layout (`tab:obj3-xai-fidelity-mi`): Deletion-AUC and ROAD-AUC, one
+    column per condition, methods sorted by their global mean rank over the six columns, best value per
+    column in bold, the proposed method's name in bold."""
+    conds = [c for c, _ in CONDS]
+    heads = {"source": "Source", "targetBefore": "Before", "targetAfter": "After"}
+    methods = list(next(iter(table.values())))
+    cols = [(c, "deletionAUC") for c in conds] + [(c, "roadAUC") for c in conds]
+    best = {}
+    ranks = {m: [] for m in methods}
+    for c, k in cols:
+        order = sorted(methods, key=lambda m: table[c][m][k][0] * (1 if k == "deletionAUC" else -1))
+        best[(c, k)] = order[0]
+        for r, m in enumerate(order, 1):
+            ranks[m].append(r)
+    fmt = lambda v: f"{v:.3f}".replace("-", "$-$")
+    lines = [r"\begin{tabular}{l" + "c" * len(cols) + "}", r"\toprule",
+             r"\textbf{Method} & \multicolumn{3}{c}{\textbf{Deletion-AUC} \boldmath{$\downarrow$}} "
+             r"& \multicolumn{3}{c}{\textbf{ROAD-AUC} \boldmath{$\uparrow$}} \\",
+             r"\cmidrule{2-7}",
+             " & " + " & ".join(r"{\textbf{" + heads[c] + "}}" for c, _ in cols) + r" \\", r"\midrule"]
+    for m in sorted(methods, key=lambda m: np.mean(ranks[m])):
+        name = r"\textbf{" + m + "}" if m == "STF-KernelSHAP" else m
+        cells = []
+        for c, k in cols:
+            mean, std = table[c][m][k]
+            v = f"{fmt(mean)}~$\\pm$~{fmt(std)}"
+            cells.append(r"\textbf{" + v + "}" if best[(c, k)] == m else v)
+        lines.append(name + " & " + " & ".join(cells) + r" \\")
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    return "\n".join(lines) + "\n"
