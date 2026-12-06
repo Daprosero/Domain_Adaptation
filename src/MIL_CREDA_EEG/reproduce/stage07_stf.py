@@ -341,3 +341,68 @@ def fidelity_latex(table) -> str:
         lines.append(name + " & " + " & ".join(cells) + r" \\")
     lines += [r"\bottomrule", r"\end{tabular}"]
     return "\n".join(lines) + "\n"
+
+
+#: case-study units: where the adaptation helps most (r3h1, BA 0.500 -> 0.833) and where it hurts (r1h1)
+CASES = ("ieee-r3h1", "ieee-r1h1")
+
+
+def unit_band_maps(units=CASES, summary_dir=None) -> dict:
+    """Per unit, STF-KernelSHAP's normalized channel x band map before and after adaptation. One model
+    explains each unit, as in chapter 6, so no centering is applied; every subject is read on the ADHD
+    output, as in `class_maps`. Also the unit's test BA under each model and how many decisions changed."""
+    d = _load(summary_dir)
+    out = {}
+    for u in units:
+        x = d[u]
+        maps = {}
+        for cond in ("targetBefore", "targetAfter"):
+            rows = x["conditions"][cond]
+            y = np.array([r["label"] for r in rows])
+            D = _difference(_outputs(rows, "STF-KernelSHAP"), y)
+            maps[cond] = (D / (np.abs(D).max() + 1e-12)).tolist()
+        B, A = x["conditions"]["targetBefore"], x["conditions"]["targetAfter"]
+        out[u] = {"maps": maps, "BAbefore": x["phase1BA"], "BAafter": x["BAtest"],
+                  "AUCbefore": x["phase1AUC"], "AUCafter": x["AUCtest"],
+                  "changed": int(sum(b["predicted"] != a["predicted"] for b, a in zip(B, A))), "n": len(B),
+                  "nADHD": int(sum(r["label"] for r in B))}
+    return out
+
+
+def render_cases(units=CASES, summary_dir=None, out=None) -> Path:
+    """Case-study figure: STF-KernelSHAP bands before and after adaptation for each unit of `units`,
+    in chapter 6's Figure 6.17 style (one row per unit and condition)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import mne
+
+    cases = unit_band_maps(units, summary_dir)
+    meta = next(iter(_load(summary_dir).values()))
+    out = Path(out) if out else repro.results_dir(STAGE) / "figures"
+    out.mkdir(parents=True, exist_ok=True)
+    (out.parent / "summary").mkdir(exist_ok=True)
+    (out.parent / "summary" / "cases.json").write_text(json.dumps(cases, indent=1))
+    info = mne.create_info(ch_names=meta["channels"], sfreq=1, ch_types="eeg")
+    info.set_montage("standard_1020", on_missing="ignore")
+    bands = [lab.capitalize() for lab in meta["bandLabels"]]
+    rows = [(u, cond, f"{u[5:]}, {label}\nBA {c['BA' + key]:.3f}")
+            for u, c in cases.items()
+            for cond, key, label in (("targetBefore", "before", "before"), ("targetAfter", "after", "after"))]
+    fig, axes = plt.subplots(len(rows), len(bands), figsize=(CELL * len(bands), 3.0 * len(rows)))
+    for i, (u, cond, title) in enumerate(rows):
+        D = np.array(cases[u]["maps"][cond])
+        for j, b in enumerate(bands):
+            im = _topomap(axes[i, j], D[:, j], info, meta["channels"])
+            if i == 0:
+                axes[i, j].set_title(b, fontsize=FONT, pad=8)
+        axes[i, 0].text(-0.14, 0.5, title, transform=axes[i, 0].transAxes, rotation=90, va="center",
+                        ha="center", fontsize=FONT)
+    fig.subplots_adjust(left=.07, right=.9, top=.95, bottom=.03, wspace=.06, hspace=.08)
+    _colorbar(fig, im, [0.92, 0.25, 0.012, 0.5])
+    pdf = out / "stf-milcreda-cases.pdf"
+    fig.savefig(pdf, dpi=300, bbox_inches="tight")
+    fig.savefig(pdf.with_suffix(".png"), dpi=120, bbox_inches="tight")
+    plt.close(fig)
+    print(pdf, {u: (c["BAbefore"], c["BAafter"], c["changed"]) for u, c in cases.items()})
+    return pdf

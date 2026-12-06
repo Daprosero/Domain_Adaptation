@@ -56,3 +56,19 @@ def test_fidelity_table_means_and_ranks(tmp_path):
         assert t[m]["n"] == 24
         assert t[m]["morf"] == pytest.approx([0.9, 0.5, 0.5])
         assert 1 <= t[m]["meanRank"] <= 4
+
+
+def test_unit_band_maps_use_one_unit_without_centering(tmp_path):
+    p = _summary(tmp_path)
+    d = json.loads((p / "stf.json").read_text())
+    for u in d:
+        d[u].update({"phase1BA": 0.5, "BAtest": 0.8, "phase1AUC": 0.6, "AUCtest": 0.9})
+        for cond in d[u]["conditions"]:
+            for r in d[u]["conditions"][cond]:
+                r["predicted"] = r["label"] if cond == "targetAfter" else 0
+    (p / "stf.json").write_text(json.dumps(d))
+    c = S.unit_band_maps(("ieee-r0h0",), p)["ieee-r0h0"]
+    B = np.array(c["maps"]["targetAfter"])
+    assert np.unravel_index(np.argmax(np.abs(B)), B.shape) == (4, 1)
+    assert (c["BAbefore"], c["BAafter"], c["n"], c["nADHD"]) == (0.5, 0.8, 12, 8)
+    assert c["changed"] == 8
