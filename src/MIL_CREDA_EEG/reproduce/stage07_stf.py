@@ -43,8 +43,9 @@ def _lenient(AI):
         AI.IEEE_TOLERANCE = saved
 
 
-def run(split=None, smoke: bool = False, out=None, strict: bool = True, threads: int = 1, manifests=None) -> Path:
-    """Explain this account's portion of UNITS into `out` (default `<stage>/raw`). `strict=False` explains
+def run(split=None, smoke: bool = False, out=None, strict: bool = True, threads: int = 1, manifests=None,
+        units=None) -> Path:
+    """Explain this account's portion of `units` (default UNITS) into `out` (default `<stage>/raw`). `strict=False` explains
     even a pick that does not reproduce (the gap stays in `reproduction`). `smoke=True` explains two
     subjects of SMOKE_UNIT, non-strict, into a temporary folder unless `out` is given."""
     from MIL_CREDA_EEG import attention_influence as AI
@@ -57,7 +58,7 @@ def run(split=None, smoke: bool = False, out=None, strict: bool = True, threads:
         units, strict, subjects = [SMOKE_UNIT], False, SMOKE_SUBJECTS
         out = Path(out) if out else Path(tempfile.mkdtemp(prefix="stage07-smoke-"))
     else:
-        units, subjects = repro.portion(UNITS, split), None
+        units, subjects = repro.portion(tuple(units or UNITS), split), None
         out = Path(out) if out else repro.results_dir(STAGE) / "raw"
     for unit in units:
         print(f"{unit} -> {out}", flush=True)
