@@ -1210,7 +1210,7 @@ def show_digit_domains_grid(
             axs[col_idx].set_title(domain)
             axs[col_idx].axis("off")
 
-        plt.suptitle(f"{title} — Clase: {only_class}")
+        plt.suptitle(f"{title} — Class: {only_class}")
     else:
         n_rows, n_cols = len(domains), len(class_list)
         fig, axs = plt.subplots(n_rows, n_cols, figsize=(n_cols * 2, n_rows * 2))
@@ -1267,7 +1267,7 @@ def show_multi_domain_class_grid(
             axs[i].set_title(domain)
             axs[i].axis("off")
 
-        plt.suptitle(f"{title} — Clase: {class_names[class_idx]}")
+        plt.suptitle(f"{title} — Class: {class_names[class_idx]}")
     else:
         fig, axs = plt.subplots(n_domains, n_classes, figsize=(n_classes * 2, n_domains * 2.5))
 
